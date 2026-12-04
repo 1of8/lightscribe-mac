@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+# lsburn-setup - rebuild the LightScribe guest from nothing.
+# Only needed if the UTM VM "lightscribe" is lost. Every step is the command
+# that built the current guest (see ../NOTES.md), but the script as a whole
+# has NOT been run end to end; read it before trusting it.
+#
+# Needs: nix, qemu-system-x86_64 + qemu-img (brew or `nix shell nixpkgs#qemu`).
+# Asks for: one macOS Automation prompt (terminal controlling UTM).
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+say() { printf '\033[1;36m==>\033[0m %s\n' "$*"; }
+
+WB=https://web.archive.org/web
+LSS_URL="$WB/20140331144231id_/http://www.pawtec.com/lightscribe_files/Linux/LSS/lightscribe-1.18.27.10-linux-2.6-intel.deb"
+LSS_SHA=cf7d8672064732c1c6752e60f57e972e7605359a178c4c9f3a92710d9e37eda5
+L4_URL="$WB/20080225235829id_/http://www.lacie.com/download/drivers/4L-1.0-r6.i586.rpm"
+L4_SHA=7d6a04ed0ca5d129d992160ede24d59f992293f5cb003578e719a52a92530724
+DEB_BASE=https://cloud.debian.org/images/cloud/trixie/latest
+DEB_IMG=debian-13-generic-amd64.qcow2   # "generic", not "genericcloud": needs sr_mod/sg/usb-storage
+
+fetch() { # url dest sha256
+  [ -f "$2" ] || curl -fSL --retry 3 -o "$2" "$1"
+  echo "$3  $2" | shasum -a 256 -c - >/dev/null || { echo "checksum mismatch: $2" >&2; exit 1; }
+}
+
+say "UTM from nixpkgs"
+[ -e utm-nix ] || nix build nixpkgs#utm -o utm-nix
+
+say "downloads"
+mkdir -p dl/debian dl/lss dl/4l vm
+fetch "$LSS_URL" dl/lss/lightscribe-1.18.27.10-linux-2.6-intel.deb "$LSS_SHA"
+fetch "$L4_URL" dl/4l/4L-1.0-r6.i586.rpm "$L4_SHA"
+if [ ! -f "dl/debian/$DEB_IMG" ]; then
+  curl -fsSL -o dl/debian/SHA512SUMS "$DEB_BASE/SHA512SUMS"
+  curl -fSL --retry 3 -o "dl/debian/$DEB_IMG" "$DEB_BASE/$DEB_IMG"
+  (cd dl/debian && grep " $DEB_IMG\$" SHA512SUMS | shasum -a 512 -c -)
+fi
+
+say "guest disk + cloud-init seed"
+cd vm
+[ -f id_ed25519 ] || ssh-keygen -q -t ed25519 -N '' -C lsburn-guest -f id_ed25519
+cp "../dl/debian/$DEB_IMG" lightscribe.qcow2
+qemu-img resize lightscribe.qcow2 8G >/dev/null
+rm -rf seed seed.iso known_hosts && mkdir seed
+printf 'instance-id: lightscribe-1\nlocal-hostname: lightscribe\n' > seed/meta-data
+cat > seed/user-data <<EOF
+#cloud-config
+disable_root: false
+ssh_pwauth: false
+users:
+  - name: root
+    ssh_authorized_keys:
+      - $(cat id_ed25519.pub)
+EOF
+printf 'version: 2\nethernets:\n  all:\n    match: {name: "e*"}\n    dhcp4: true\n' > seed/network-config
+hdiutil makehybrid -quiet -iso -joliet -default-volume-name cidata -o seed.iso seed
+cat > ssh_config <<EOF
+Host lsguest
+  HostName 127.0.0.1
+  Port 2222
+  User root
+  IdentityFile $ROOT/vm/id_ed25519
+  IdentitiesOnly yes
+  UserKnownHostsFile $ROOT/vm/known_hosts
+  StrictHostKeyChecking accept-new
+  BatchMode yes
+  ServerAliveInterval 15
+EOF
+
+say "provisioning under plain QEMU TCG (several minutes)"
+qemu-system-x86_64 -machine q35 -accel tcg,thread=multi -cpu max -smp 4 -m 2048 \
+  -display none -serial file:serial.log -pidfile qemu.pid -daemonize \
+  -drive if=virtio,file=lightscribe.qcow2,format=qcow2 \
+  -drive if=virtio,file=seed.iso,format=raw,readonly=on \
+  -nic user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:2222-:22
+for i in $(seq 1 120); do ssh -F ssh_config -o ConnectTimeout=4 lsguest true 2>/dev/null && break; sleep 5; done
+scp -q -F ssh_config ../dl/lss/*.deb ../dl/4l/*.rpm lsguest:/root/
+ssh -F ssh_config lsguest 'set -e; export DEBIAN_FRONTEND=noninteractive
+  cloud-init status --wait >/dev/null 2>&1 || true
+  dpkg --add-architecture i386
+  apt-get update -qq
+  apt-get install -y -qq --no-install-recommends libc6:i386 libstdc++6:i386 zlib1g:i386 rpm cpio sg3-utils lsscsi usbutils >/dev/null
+  dpkg -i /root/lightscribe-1.18.27.10-linux-2.6-intel.deb
+  # alien refuses i386 rpms on an amd64 host; unpack directly instead
+  cd / && rpm2cpio /root/4L-1.0-r6.i586.rpm | cpio -idmu --quiet
+  ldconfig
+  ldd /usr/4L/4L-cli | grep -q "not found" && { echo "4L-cli has unresolved libraries"; exit 1; }
+  echo sg > /etc/modules-load.d/sg.conf
+  touch /etc/cloud/cloud-init.disabled
+  apt-get clean; sync; systemctl poweroff' || true
+while kill -0 "$(cat qemu.pid 2>/dev/null)" 2>/dev/null; do sleep 2; done
+cd "$ROOT"
+
+say "importing into UTM (approve the Automation prompt if macOS shows one)"
+open -g utm-nix/Applications/UTM.app; sleep 6
+osascript <<EOF
+tell application "UTM"
+  -- only a minimal record is accepted by "make"; the rest goes through update
+  set vm to make new virtual machine with properties {backend:qemu, configuration:{name:"lightscribe", architecture:"x86_64", drives:{{source:POSIX file "$ROOT/vm/lightscribe.qcow2"}}}}
+  set c to configuration of vm
+  set memory of c to 2048
+  set cpu cores of c to 4
+  set hypervisor of c to false
+  set directory share mode of c to none
+  set d to item 1 of drives of c
+  set interface of d to VirtIO
+  set drives of c to {d}
+  set n to item 1 of network interfaces of c
+  set mode of n to emulated
+  set hardware of n to "virtio-net-pci"
+  -- plain "TCP" resolves to the serial-port enumerator and is rejected
+  set port forwards of n to {{protocol:«constant ****TcPp», host address:"127.0.0.1", host port:2222, guest address:"", guest port:22}}
+  set network interfaces of c to {n}
+  update configuration of vm with c
+end tell
+EOF
+say "done. Try: bin/lsburn status"

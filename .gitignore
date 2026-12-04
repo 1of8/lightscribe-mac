@@ -1,0 +1,12 @@
+# guest disk, ssh key, downloads, build outputs
+vm/
+dl/
+utm-nix
+out/
+preview/
+# not ours to publish
+music/
+*.jpg
+*.png
+*.bmp
+.DS_Store

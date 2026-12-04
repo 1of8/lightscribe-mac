@@ -1,0 +1,245 @@
+#!/usr/bin/env bash
+# lsburn - burn an image as a LightScribe label from Apple Silicon macOS.
+# The work happens in an emulated x86_64 Debian guest in UTM (HP LSS 1.18.27.10
+# + LaCie 4L-cli); this script converts the image, boots the guest, hands it
+# the USB drive and streams the burn. See ../README.md.
+set -euo pipefail
+
+self=${BASH_SOURCE[0]}
+while [ -L "$self" ]; do
+  t=$(readlink "$self")
+  case "$t" in /*) self=$t ;; *) self="$(dirname "$self")/$t" ;; esac
+done
+ROOT="$(cd "$(dirname "$self")/.." && pwd)"
+
+VM="${LSBURN_VM:-lightscribe}"
+USBID="${LSBURN_USB:-13FD:0840}"        # Initio bridge in the BUNUD enclosure
+UTMAPP="${LSBURN_UTM_APP:-$ROOT/utm-nix/Applications/UTM.app}"
+UTMCTL="${LSBURN_UTMCTL:-$ROOT/utm-nix/bin/utmctl}"
+SSHCFG="$ROOT/vm/ssh_config"
+OUT="${LSBURN_OUT:-$ROOT/out}"
+SIZE=2772                                # 600 dpi across the 4.62in label
+
+usage() {
+  cat <<'EOF'
+usage:
+  lsburn [burn] [options] <image>   convert, then burn (asks before burning)
+  lsburn preview [options] <image>  convert and open a simulated disc; no drive
+  lsburn status                     guest, drive and disc state
+  lsburn eject | load               open / close the tray
+  lsburn release                    give the drive back to macOS
+  lsburn stop                       release the drive and shut the guest down
+  lsburn ssh [command...]           shell (or command) in the guest
+
+image options:
+  --mix luma|blue|R,G,B   grayscale weights. luma (default) is a normal
+                          conversion; blue (0.15,0.30,0.55) darkens warm
+                          subjects against blue backgrounds
+  --focus CX,CY,R         source pixel placed on the disc centre and the source
+                          radius mapped to the disc edge. Use it to move the
+                          hub hole off the subject. Default: centred full bleed
+  --contrast N            sigmoidal contrast strength (default 5; 0 = off)
+  --gamma G               midtone lift before contrast (default 1.15)
+
+burn options:
+  -q best|medium|draft    quality (default best, about 18 min)
+  -m full|content|title   label mode (default full)
+  -d, --drive-preview     render 4L-cli's own preview from the drive; no burn
+  -r, --release           give the drive back to macOS when the burn is done
+  -y, --yes               skip the "label side down?" confirmation
+
+environment: LSBURN_VM, LSBURN_USB (VID:PID), LSBURN_UTMCTL, LSBURN_OUT
+EOF
+  exit "${1:-0}"
+}
+
+say() { printf '\033[1;36m==>\033[0m %s\n' "$*"; }
+die() { printf '\033[1;31mlsburn:\033[0m %s\n' "$*" >&2; exit 1; }
+
+if command -v magick >/dev/null 2>&1; then
+  im() { command magick "$@"; }
+else
+  im() { nix shell nixpkgs#imagemagick -c magick "$@"; }
+fi
+gssh() { ssh -F "$SSHCFG" lsguest "$@"; }
+guest_up() { gssh -o ConnectTimeout=4 true 2>/dev/null; }
+vm_status() { "$UTMCTL" status "$VM" 2>/dev/null || echo unknown; }
+
+# ---- image ------------------------------------------------------------------
+quality=best mode=full mix=luma focus="" contrast=5 gamma=1.15
+assume_yes=0 drive_preview=0 release_after=0
+bmp="$OUT/label.bmp"
+
+convert_image() {
+  local src=$1 w cx cy r d
+  [ -f "$src" ] || die "no such file: $src"
+  case "$mix" in
+    luma) w="0.2126 0.7152 0.0722" ;;
+    blue) w="0.15 0.30 0.55" ;;
+    *,*,*) w=${mix//,/ } ;;
+    *) die "bad --mix: $mix" ;;
+  esac
+  local geom=() tone=(-gamma "$gamma")
+  if [ -n "$focus" ]; then
+    IFS=, read -r cx cy r <<<"$focus"
+    [ -n "${r:-}" ] || die "bad --focus (want CX,CY,R): $focus"
+    d=$((r * 2))
+    # edge-extend when the requested disc reaches past the source image
+    geom=(-virtual-pixel edge -set option:distort:viewport "${d}x${d}+$((cx - r))+$((cy - r))"
+          -filter point -distort SRT 0 +repage -filter Lanczos -resize "${SIZE}x${SIZE}!")
+  else
+    geom=(-resize "${SIZE}x${SIZE}^" -gravity center -extent "${SIZE}x${SIZE}")
+  fi
+  [ "$contrast" = 0 ] || tone+=(-sigmoidal-contrast "${contrast}x50%")
+  mkdir -p "$OUT"
+  say "converting $(basename "$src") -> $bmp"
+  im "$src" -background white -alpha remove -alpha off \
+    -color-matrix "$w $w $w" -colorspace Gray -normalize \
+    "${geom[@]}" "${tone[@]}" -unsharp 0x3+0.8+0.02 \
+    -type TrueColor "BMP3:$bmp"
+  # simulated disc: gold coating, printable ring only (23.8-58.7 mm radius)
+  im "$bmp" -resize 800x800 -colorspace sRGB +level-colors '#3a2f14','#d8c26a' \
+    \( -size 800x800 xc:black -fill white -draw 'circle 400,400 400,7' \
+       -fill black -draw 'circle 400,400 400,238' \) \
+    -alpha off -compose CopyOpacity -composite -background '#1c1c1c' -alpha remove \
+    "$OUT/label-preview.png"
+  say "simulated disc: $OUT/label-preview.png"
+}
+
+# ---- guest and drive --------------------------------------------------------
+ensure_guest() {
+  [ -x "$UTMCTL" ] || die "utmctl not found at $UTMCTL (see README: rebuild)"
+  if ! guest_up; then
+    pgrep -xq UTM || { open -g "$UTMAPP"; sleep 5; }
+    if [ "$(vm_status)" != started ]; then
+      say "starting UTM guest '$VM' (emulated x86_64, about a minute)"
+      # prints harmless "OSStatus error -10004" lines; SSH is the real check
+      "$UTMCTL" start --hide "$VM" 2>/dev/null || true
+    fi
+    local i
+    for i in $(seq 1 90); do
+      guest_up && break
+      [ "$i" = 90 ] && die "guest SSH did not come up on 127.0.0.1:2222"
+      sleep 3
+    done
+  fi
+}
+
+ensure_drive() {
+  local i
+  if ! gssh 'test -b /dev/sr0'; then
+    say "capturing USB drive $USBID into the guest (macOS loses it until 'lsburn release')"
+    "$UTMCTL" usb connect --hide "$VM" "$USBID" 2>/dev/null ||
+      die "USB capture failed; is the drive plugged in? ($UTMCTL usb list)"
+    for i in $(seq 1 30); do
+      gssh 'test -b /dev/sr0' && break
+      [ "$i" = 30 ] && die "guest never saw /dev/sr0"
+      sleep 2
+    done
+  fi
+  gssh 'sg_inq /dev/sr0 >/dev/null' || die "SG_IO failed on /dev/sr0"
+  enum=$(gssh '4L-cli enumerate 2>&1' || true)
+  drive=$(printf '%s\n' "$enum" | sed -n 's/^Drive path: //p' | head -1)
+  [ -n "$drive" ] || { printf '%s\n' "$enum" >&2; die "no LightScribe drive enumerated in the guest"; }
+  say "drive: $(printf '%s\n' "$enum" | sed -n 's/^Full name: //p' | head -1) at $drive"
+}
+
+ensure_disc() {
+  local media
+  media=$(gssh "4L-cli mediainfo $drive 2>&1" || true)
+  if ! printf '%s\n' "$media" | grep -q 'Oriented for labeling: 1'; then
+    printf '%s\n' "$media" >&2
+    gssh "4L-cli open $drive" >/dev/null 2>&1 || true
+    if printf '%s\n' "$media" | grep -q 'Lightscribe media: 1'; then
+      die "disc is LightScribe but upside down. Tray opened: flip it label side DOWN, then rerun"
+    fi
+    die "no LightScribe disc ready for labeling (tray opened)"
+  fi
+}
+
+release_drive() {
+  # unlike "usb connect", disconnect takes only the device, no VM name
+  "$UTMCTL" usb disconnect "$USBID" 2>/dev/null && say "drive returned to macOS" ||
+    echo "lsburn: drive was not attached to the guest" >&2
+}
+
+# ---- commands ---------------------------------------------------------------
+parse_opts() {
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -q) quality=$2; shift 2 ;;
+      -m) mode=$2; shift 2 ;;
+      --mix) mix=$2; shift 2 ;;
+      --focus) focus=$2; shift 2 ;;
+      --contrast) contrast=$2; shift 2 ;;
+      --gamma) gamma=$2; shift 2 ;;
+      -d|--drive-preview) drive_preview=1; shift ;;
+      -r|--release) release_after=1; shift ;;
+      -y|--yes) assume_yes=1; shift ;;
+      -h|--help) usage ;;
+      -*) echo "lsburn: unknown option $1" >&2; usage 2 ;;
+      *) break ;;
+    esac
+  done
+  [ $# -eq 1 ] || usage 2
+  src=$1
+  case "$quality" in best|medium|draft) ;; *) die "bad -q: $quality" ;; esac
+  case "$mode" in full|content|title) ;; *) die "bad -m: $mode" ;; esac
+}
+
+cmd_preview() {
+  parse_opts "$@"
+  convert_image "$src"
+  open "$OUT/label-preview.png" 2>/dev/null || true
+}
+
+cmd_burn() {
+  parse_opts "$@"
+  convert_image "$src"
+  ensure_guest
+  ensure_drive
+  ensure_disc
+  scp -q -F "$SSHCFG" "$bmp" lsguest:/root/label.bmp
+  if [ "$drive_preview" = 1 ]; then
+    gssh "4L-cli preview -q $quality -m $mode -s fit_auto -p 800 -o /root/preview.bmp $drive /root/label.bmp" >/dev/null
+    scp -q -F "$SSHCFG" lsguest:/root/preview.bmp "$OUT/4L-preview.bmp"
+    im "$OUT/4L-preview.bmp" "$OUT/4L-preview.png"
+    say "drive-side preview: $OUT/4L-preview.png"
+    open "$OUT/4L-preview.png" 2>/dev/null || true
+    return
+  fi
+  gssh "4L-cli printinfo -q $quality -m $mode $drive" | sed -n '/Optimized/p'
+  if [ "$assume_yes" != 1 ]; then
+    read -r -p "Burn onto the loaded disc? This is permanent. [y/N] " a
+    case "$a" in y|Y|yes) ;; *) die "aborted" ;; esac
+  fi
+  say "burning ($quality, $mode). Do not unplug the drive or quit UTM"
+  ssh -tt -F "$SSHCFG" lsguest "4L-cli print -q $quality -m $mode -s fit_auto $drive /root/label.bmp" </dev/null
+  say "burn finished"
+  if [ "$release_after" = 1 ]; then release_drive; else say "run 'lsburn release' to give the drive back to macOS"; fi
+}
+
+cmd_status() {
+  echo "utm vm '$VM': $(vm_status)"
+  if ! guest_up; then echo "guest ssh: down"; return; fi
+  echo "guest ssh: up"
+  if ! gssh 'test -b /dev/sr0'; then echo "drive: not attached to guest (macOS has it, or unplugged)"; return; fi
+  gssh '4L-cli enumerate 2>&1 | grep -vE "^Using"; 4L-cli mediainfo /dev/sr0 2>&1 | grep -vE "^Using"'
+}
+
+cmd=${1:-}
+case "$cmd" in
+  ""|-h|--help|help) usage ;;
+  burn) shift; cmd_burn "$@" ;;
+  preview) shift; cmd_preview "$@" ;;
+  status) cmd_status ;;
+  eject) ensure_guest; ensure_drive; gssh "4L-cli open $drive" >/dev/null ;;
+  load) ensure_guest; ensure_drive; gssh "4L-cli close $drive" >/dev/null ;;
+  release) release_drive ;;
+  stop)
+    release_drive || true
+    if guest_up; then gssh 'systemctl poweroff' 2>/dev/null || true; say "guest shutting down"
+    else "$UTMCTL" stop "$VM" 2>/dev/null || true; fi ;;
+  ssh) shift; ensure_guest; if [ $# -gt 0 ]; then gssh "$@"; else ssh -t -F "$SSHCFG" lsguest; fi ;;
+  *) cmd_burn "$@" ;;
+esac
